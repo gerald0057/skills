@@ -14,7 +14,7 @@
 | `gx-workbench-plugin` | 按宿主实际 API、服务和编译 SDK 开发通用插件，定位并修复版本不兼容 | [`skills/gx-workbench-plugin`](skills/gx-workbench-plugin/) |
 | `logic-analyzer` | 安全采集并流式检查、测量 DSView 数字逻辑波形 | [`skills/logic-analyzer`](skills/logic-analyzer/) |
 | `smartrf-diagnostics` | 分析 SmartRF v4 全量诊断、链路状态、统计与 PHY 异常 | [`skills/smartrf-diagnostics`](skills/smartrf-diagnostics/) |
-| `smartrf-debugio` | 使用 gx-dsview-cli 采集并分析无线 DebugIO 时序 | [`skills/smartrf-debugio`](skills/smartrf-debugio/) |
+| `smartrf-debugio` | 推断无线 DebugIO 通道与设备归属，分析收发和连接过程证据；采集由 logic-analyzer 提供 | [`skills/smartrf-debugio`](skills/smartrf-debugio/) |
 | `redmine-access` | 提供紧凑 Redmine 查询、经确认的附件下载与本地分析，以及同一 Issue 操作包的安全写入 | [`skills/redmine-access`](skills/redmine-access/) |
 | `gx-gitlab` | 只读查询 GitLab 实例、项目、提交、Issue/MR、发布及包信息，并诊断 CI 状态与日志 | [`skills/gx-gitlab`](skills/gx-gitlab/) |
 | `weekly-report` | 根据 iBrain 项目看板整理本周总结并合并下周计划 | [`skills/weekly-report`](skills/weekly-report/) |
@@ -56,7 +56,7 @@
 | POSIX shell | 符号链接安装必需 | 运行 `scripts/install-local.sh`；Linux、macOS 和 WSL 可直接使用 |
 | GitHub CLI 2.90.0+ | 使用 `gh skill` 时必需 | 从 GitHub 安装，或从本地目录复制安装 Skill |
 | Codex、Claude Code、OpenCode 或 DSH | 至少一个 | 实际加载和运行 Skill；OpenCode 按 V2 说明 |
-| `gx-dsview-cli` 与兼容逻辑分析仪 | 可选 | 仅 `smartrf-debugio` 实时采集需要；离线分析和安装不需要 |
+| `gx-dsview-cli` 与兼容逻辑分析仪 | 按任务需要 | `logic-analyzer` 的 DSL 校验需要 CLI，实时采集还需要硬件；DebugIO 标准结果分析不需要硬件 |
 
 仓库安装、结构校验和核心脚本测试不需要项目级 Python/Node.js 依赖。
 `fwsize-report` 的统计核心使用 Python 3.11+ 标准库；PDF 生成另需 WeasyPrint、
@@ -720,7 +720,7 @@ claude plugin marketplace remove gerald0057-skills
 ## 环境说明
 
 - `smartrf-diagnostics` 是纯说明型 Skill；若工作区包含 SmartRF v4 源码，可进一步校准字段语义。
-- `smartrf-debugio` 的实时采集能力依赖 Linux、`gx-dsview-cli` 和兼容逻辑分析仪；离线分析不要求连接硬件。
+- `smartrf-debugio` 使用 Python 标准库分析 `logic-analyzer` 生成的结果 JSON 与完整边沿 JSONL；原始 DSL/CSV 读取及用户要求的 USB 采集通过 `logic-analyzer` 完成，使用这些流程时需同时安装两个 Skill。已有标准结果的离线分析不要求硬件或 CLI。
 - Skill 可能指导 Agent 执行本地命令。安装前应检查 `SKILL.md` 和附带资源，并遵循客户端权限提示。
 
 ## 维护

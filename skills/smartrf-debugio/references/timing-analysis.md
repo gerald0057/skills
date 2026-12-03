@@ -1,147 +1,147 @@
-# 无线 DebugIO 时序分析参考
+# 无线 DebugIO 识别与时序语义
 
-本文档已根据当前需求配置四类射频硬件信号。物理通道编号、双设备分组和黄金阈值仍需从每次 capture 或后续 `golden.dsl` 获得。
+## 信号模型
 
-## 目录
+本模型来自已确认的射频硬件 DebugIO 定义：四类信号均 idle-low、active-high，由硬件直接输出；单设备半双工。一台设备最多四类信号，当前分析支持一至两台设备，允许缺少任意部分信号。
 
-- [观测模型](#观测模型)
-- [信号字典](#信号字典)
-- [通道角色识别](#通道角色识别)
-- [事务状态机](#事务状态机)
-- [指标字典](#指标字典)
-- [采样分辨率](#采样分辨率)
-- [异常与缺失信号](#异常与缺失信号)
-- [CPU 与包长边界](#cpu-与包长边界)
+| 角色 | 上升沿 | 下降沿 | 含义 |
+| --- | --- | --- | --- |
+| `TXEN` | TX 状态开始，进入 TX rampup | TX 状态结束 | 高电平包含 rampup 及后续空口发送，不等于纯空口时长 |
+| `RXEN` | RX 状态开始，进入 RX rampup | RX 状态结束 | 高电平覆盖 rampup、同步搜索及同步后的剩余空口接收 |
+| `SYNC_WIN` | RX rampup 完成，真正具备同步搜索能力 | 同步搜索结束 | 搜索窗口通常包含在同设备 RXEN 内 |
+| `SYNC_PUL` | 检出同步字完成 | 无独立业务含义 | 约 50 ns 的正脉冲，脉宽不是业务指标 |
 
-## 观测模型
+同设备的顺序是 `RXEN↑ → RX rampup → SYNC_WIN↑ → 可以同步搜索`。RXEN 拉起仅表示开始准备接收，不表示此刻已能同步；`SYNC_WIN↑ - RXEN↑` 应等于该次接收使用的硬件配置 `rx_rampup_us`。它不是任意“准备时间”，也不是从经验范围挑出的固定阈值。未知配置时可报告观测值作为 rampup 估计，不能把估计值当作已知配置。不同设备、不同配置阶段分别比较，不以两台设备延迟相同作为身份判据。
 
-为每个结论标注：
+观察到同步时，SYNC_PUL 位于窗口中或关闭边界，SYNC_WIN 紧随其后立即关闭；RXEN 继续保持高电平，是因为还要接收剩余空口调制信号，接收完毕才拉低。这段时长不是 CPU 处理时间，也不能作为 SYNC_PUL 识别错误的依据。未同步而接收超时时，SYNC_WIN 与 RXEN 一起关闭，此时不应出现 SYNC_PUL；窗口从打开到超时关闭的时长应与本设备配置的 `rxtov_us` 一致。
 
-1. `observed`：逻辑分析仪直接采到的 GPIO 电平、边沿或 sample index；
-2. `proxy`：用户确认由射频硬件直接输出，可代表 TX/RX/sync 状态；
-3. `inferred`：依据包含关系、时序顺序或跨设备相关性推断出的角色/事务。
+直接测到的是 GPIO 电平和 sample 位置（`observed`）；射频状态是已定义的硬件代理语义（`proxy`）；未提供映射时的角色、分组及连接阶段仍属于推断（`inferred`）。SYNC_PUL 表示同步字检测，不证明后续 payload、CRC 或上层接收成功。
 
-GPIO 边沿是 observed，TX/RX/sync 语义是已配置的硬件 proxy。不要把 sync pulse 擅自命名为 preamble、SFD 或其他未确认的 PHY 精确边界。
+## 硬件时序约束与配置核对
 
-## 信号字典
-
-所有信号 idle 为低，且来自射频硬件直接输出：
-
-| 角色 | 编码 | 上升沿 | 下降沿 | 高电平/脉冲含义 | 证据 |
-| --- | --- | --- | --- | --- | --- |
-| `txen` | level | TX 开始 | TX 结束 | TX 持续时间 | observed + proxy |
-| `rxen` | level | RX 开始 | RX 结束 | RX 活跃时间 | observed + proxy |
-| `sync_window` | level | sync window 开始 | sync window 结束 | RX 内的同步搜索窗口 | observed + proxy |
-| `sync_pulse` | pulse | 同步到空中包 | 不单独定义 | 约 50 ns；宽度无业务指标意义 | observed + proxy |
-
-典型 RX 关系：
-
-- `rxen` 上升后经历约 5–50 µs ramp-up，再出现 `sync_window` 上升；该范围是需求中的经验描述，不是 pass/fail 阈值。
-- 成功同步时，`sync_window` 内出现 `sync_pulse`，随后 window 结束；`rxen` 继续到剩余 payload 接收完成。
-- `sync_pulse` 只证明同步 marker 被观察到；没有 packet-done、CRC 或上层 marker 时，不进一步声称 payload、CRC 或业务接收成功。
-- 未同步或受干扰时，可能始终没有 `sync_pulse`；rxtov 后 `sync_window` 与 `rxen` 几乎同时下降。“几乎同时”的容差尚未定义，只能标为候选 timeout。
-
-## 通道角色识别
-
-最多处理两个设备、每设备四路，共八个物理通道；实际 capture 可以只有 TXEN/RXEN 或缺少部分 sync 信号。
-
-按以下优先级识别：
-
-1. 使用用户提供的 `physical channel -> device -> signal` 映射，置信度 `confirmed`。
-2. 使用 `golden.dsl` 中已经验证的通道标签和结构，置信度 `golden-matched`。
-3. 只有波形时，基于结构生成 `candidate`，并列出证据与反例；不得直接改名为已确认角色。
-
-候选结构：
-
-- `sync_window` 应完全或大部分位于同设备 `rxen` 高电平内；
-- `sync_pulse` 应是位于 `sync_window` 内的极窄正 pulse；
-- `rxen` 通常包含 ramp-up、sync window 和接收尾部；
-- `txen` 是独立 active-high 区间，不要求包含 sync 子信号；
-- 同设备 TXEN/RXEN 不重入，典型完整顺序是 `TX -> RX` 或 `RX -> TX`；
-- 设备 A TX 与设备 B RX 可以同时出现，这是正常跨设备配对，不违反单设备半双工。
-
-若无法可靠划分两个设备的通道组，分别输出候选组合与置信度，不计算要求设备归属的跨设备指标。
-
-## 事务状态机
-
-每台设备独立维护：
+同一采样时钟下，对候选发送设备 A 和接收设备 B，使用时间单位一致的关系：
 
 ```text
-IDLE -> TX_ACTIVE -> IDLE/RX_ACTIVE
-IDLE -> RX_ACTIVE -> IDLE/TX_ACTIVE
-RX_ACTIVE -> SYNC_WINDOW -> SYNC_FOUND -> RX_ACTIVE -> IDLE
-RX_ACTIVE -> SYNC_WINDOW -> RX_TIMEOUT_CANDIDATE -> IDLE
+B 的观测 RX rampup = t(B.SYNC_WIN↑) - t(B.RXEN↑)
+A 的 preamble 起点 = t(A.TXEN↑) + A.tx_rampup
+A 的 syncword 起点 = preamble 起点 + A.preamble_airtime
+A 的 syncword 终点 = syncword 起点 + A.syncword_airtime
+t(B.SYNC_PUL↑) ≈ A 的 syncword 终点
 ```
 
-配对规则：
+上式最后一项以 B 的 SYNC_WIN 包围 A 的整个 syncword 为前提：窗口应在 syncword 开始时已打开，并覆盖到结束；仅包围 SYNC_PUL 一个点不够。已知传播、硬件输出或采集链路固定延迟时明确列出其修正及来源；未知时不编造补偿或精度。反方向 B→A 独立计算，不能默认两端 rampup 相等。同步后还要核对 `SYNC_PUL↑ → SYNC_WIN↓ → RXEN↓` 的关系；同 sample 边沿只能表述为同时观测，不能推断其先后。
 
-1. 从 capture 中段寻找完整事件，排除文件起点已为高和文件结尾仍为高的半事件。
-2. 对 level 信号按同通道 `rise -> next fall` 配对；出现第二个 rise、缺 fall 或负 duration 时标异常。
-3. 只将位于 RXEN 区间内的 sync window/pulse 关联到该 RX 事务。
-4. 单设备事件不并发，按时间顺序配对；两个设备分别维护状态，不混用 rise/fall。
-5. 没有 sync pulse 时不默认等于 timeout；只有 window/rxen 收尾关系满足已确认容差后才升级为 timeout。
-6. 不应用默认毛刺过滤；特别保留单 sample 或双 sample 的 sync pulse 候选。
+未同步超时的完整事务另按以下关系核对；所有时长换算为 µs 后与硬件配置比较：
 
-## 指标字典
+```text
+SYNC_PUL：不应出现
+t(SYNC_WIN↓) ≈ t(RXEN↓)
+t(SYNC_WIN↓) - t(SYNC_WIN↑) ≈ rxtov_us
+t(RXEN↓) - t(RXEN↑) ≈ rx_rampup_us + rxtov_us
+```
 
-| Metric ID | 计算 | 含义/条件 |
+这里 `rxtov_us` 从 SYNC_WIN 打开、真正可以同步时起算，不从 RXEN 上升起算。等式中的近似仅反映采样量化及有依据的硬件/采集延迟。同步成功可提前关闭窗口，因此成功事务的窗口宽度不要求等于 `rxtov_us`。选择同一配置阶段的超时候选逐项比较；混合成功与超时事务的 `sync_window_width` 全体均值不能拿来验证 `rxtov_us`。有限样例只能支持对应样例的核对。
+
+配置已知时，对各候选列出期望值、实测 sample/时间、偏差与采用的量化或已知延迟依据，按事件所属配置阶段比较。RX rampup 不符合、超时候选窗口宽度不符合 `rxtov_us`、同步字未被窗口覆盖或发送完成与标记不对齐，都应作为候选反例报告。显式映射有反例时保持映射并报告冲突，不自动改接线结论。脉冲宽度和窗口关闭启发式容差不能挪用成 rampup、`rxtov_us` 或跨设备对齐的硬件公差。
+
+配置未知时，仍自主完成形态、包含、互斥及重复性推断，并给出可测的 RX rampup 估计与 TX↑→对端 SYNC_PUL↑间隔，标明未完成配置验证。需要消除歧义时询问对应设备的 `rx_rampup_us`、`rxtov_us`、`tx_rampup_us`、preamble/syncword 的空口时长（或足以计算时长的 PHY 配置），只问当前判定缺少的部分。不能假定 bit rate 等于 symbol rate，或把 TX↑直接当作 preamble 起点。若窗口被截断、采样率不足、缺通道或多组关系等价，应说明是哪项限制，再询问最小必要信息。
+
+当前脚本不接收硬件配置，上述核对由会话结合已提供配置和工具测量完成，不改变原始 JSON 的 `hardware_timing_validation=not_performed`。核对结论须说明覆盖的事件或窗口；有限样例对齐不等于全文件逐事件验证。没有完成配置核对时，TX 包含对端标记仅是弱候选证据。核对符合也不免除会话确认，且不证明包身份或 CRC 成功。
+
+## 角色与设备归属
+
+角色和分组联合推断：先比较脉宽与活动情况，再比较通道间的包含、重叠、同步标记与窗口关闭的关系，寻找 RXEN/SYNC_WIN/SYNC_PUL 组合。TXEN 候选依据同设备收发互斥和切换关系补充。确定可用角色后，再计算对端发送与本机接收的候选对应。
+
+支持某个角色的证据也可能支持另一个解释。RXEN 与 SYNC_WIN 形态相同、只有两路交替信号、全低或极少活动的通道，都可能无法唯一识别。候选排序是有约束的启发式，不是统计校准概率。保留支持事件、反例、代表性位置及有竞争力的候选，不将第一名自动视为已确认。低活动或复杂组合无法满足当前约束时，可使用部分或完整映射继续计算可测指标。
+
+用户给出的映射锁定角色和设备归属；自动推断只能补未指定角色。映射与半双工或包含关系冲突时报告矛盾，不重新排列映射掩盖冲突。设备 A/B 为结果内的分组标签，不代表实际产品型号或 Host/Device。
+
+同设备 TXEN/RXEN 高电平重叠是分组、映射或信号模型的反例。不同设备的 TXEN/RXEN 可以正常重叠。当前最多建立两台设备假设，其余通道保留未归属，不硬塞进最近的设备。
+
+当前规则版本为 `hardware-v3`。下表是无配置输入时的启发式阈值，不是硬件规格或通过标准；人工标注片段用于回放校准，校准集上的匹配不代表未见波形的准确率：
+
+| 规则 | 当前判据 |
+| --- | --- |
+| 自动识别活动门槛 | 二联包含关系至少有 2 个完整高电平区间；具备完整 RX/窗口/窄标记三联证据时允许 1 个完整周期，记录 `support=single_cycle` 和低证据警告 |
+| RX/窗口包含 | 窗口在 RX 内且起点晚于 RX 的次数，除以两者较大的完整区间数，至少为 0.8；RX 平均宽度大于窗口 |
+| 本设备 RX rampup 稳定性 | 至少两次 `窗口↑ - RX↑` 的极差不超过 2 samples，候选加 2 分；不满足时不排除候选，需检查配置变化、映射或采样限制；稳定不等于符合配置 |
+| 窄信号歧义 | 内层平均宽度不超过 `max(2 samples, RX 平均宽度 / 8)` 时，保留它是窗口或同步标记的等分解释 |
+| 同步标记候选 | 最大完整宽度不超过 `max(2, ceil(采样率 × 100 ns))` samples，平均宽度还须不超过 `max(2 samples, 窗口平均宽度 / 4)`；至少 80% 的已观察标记在窗口结束前 `0..ceil(采样率 × 250 ns)` samples 上升 |
+| 完整关系优先 | 先最大化不复用通道的完整 RX/窗口/窄标记三联数，再比较分数；不能以多个弱二联解释挤掉完整三联，把一台设备拆成两台 |
+| 双设备 rampup | 各自对照本设备配置；脚本不根据两台设备的观测延迟是否相同加分或排除候选 |
+| TX 补充 | 与同设备 RX 无高电平重叠，包括边界截断区间；至少 80% 的对应计数满足邻近切换，邻近距离取 TX/RX 平均宽度的较大者；三联支持单周期时，TX 也可只观察到一次 |
+| TX 对端支持 | 对端同步标记的上升沿落在候选 TX 的 `[rise, fall)` 内，比例至少为 0.8 时额外加分；这只是弱支持，尚未验证 TX rampup、preamble/syncword 时长及接收窗口对 syncword 的覆盖，不能确认真正发送源或包身份 |
+| 近优整体组合 | 在完整三联数相同的组合中，保留与最佳得分差不超过 0.25 的组合；只有在这些组合中一致的角色才给出自动通道归属 |
+
+同步标记比例以完整标记数为分母，分子为 `complete_sync_cycles`：不同完整 RX 内各有一个完整且起点晚于 RX 的窗口和一个完整标记，标记上升满足窗口关闭容差。多窗口、多标记或相互不包含的片段不能凑成三联；同一 RX 内的多个脉冲不能算重复周期。允许搜索或超时窗口没有标记；`window_sync_ratio` 为这些有效周期数除以完整窗口数，`support=repeated` 要求至少两个有效周期。搜索中的上界剪枝只排除不可能进入近优集合的组合；仍超出候选预算时返回错误，不能静默丢掉竞争解释。
+
+同步关闭容差按采样率换算并向上取整，允许量化后的 1–2 sample 脉冲及小幅窗口关闭延迟，不要求脉冲下降沿与窗口下降沿相同。此容差不扩展 TX/RX 重叠、窗口包含或事务统计边界。只有单个完整三联时可以给出 `inferred`，但必须同时报告单周期、未验证重复性；只有截断高电平、单次二联关系或静止通道时不套用其他文件的通道编号。
+
+同设备的角色由关系推断，不依赖通道编号、文件名、信号列名称或人工标签。未归属通道仍是 `unknown`，不能直接判为软件调试。与已识别硬件活动相关的额外通道可以提出“疑似软件标记”的人工复核假设，但当前脚本没有足够已确认软件来源的标注来自动确定这一类别。
+
+## 缺失与不确定
+
+| `signals.<role>.status` | 解释 |
+| --- | --- |
+| `confirmed` | 由用户映射指定，不表示算法已验证其物理语义 |
+| `inferred` | 在保留的近优整体组合中，该角色有一致通道 |
+| `ambiguous` | 角色或设备存在竞争候选，不能唯一确定 |
+| `inactive` | 已分配通道在窗口内没有边沿；不保证电平为低 |
+| `not_observed` | 当前窗口没有足够信息找到该角色 |
+| `not_captured` | 映射将该角色设为 `null` |
+
+未找到不等于设备不产生该信号。全低通道也可能是无关信号或当前窗口没有业务。没有 SYNC_PUL 时保留“未观察到同步标记”，不能直接改写成“接收失败”。只剩 TXEN 时可测 TX 区间；只剩 RXEN 时可测 RX 区间，不据此区分接收成功与超时。
+
+## 事务与指标
+
+每台设备独立按 `rise → next fall` 还原高电平区间。将完整包含的搜索窗口和同步标记归入 RX 事务，同 sample 的边沿只作为同时观测处理。首尾高电平截断区间保留计数和位置，但排除完整时长统计；它们仍可证明 TX/RX 同时处于高电平。单 sample 脉冲保留。
+
+| `transactions.metrics` 字段 | sample 域计算 | 条件 |
 | --- | --- | --- |
-| `tx_duration` | `txen_fall - txen_rise` | 射频 TX 状态持续时间 |
-| `rx_duration` | `rxen_fall - rxen_rise` | 射频 RX 状态持续时间 |
-| `rx_rampup` | `sync_window_rise - rxen_rise` | 两个 marker 都存在时计算 |
-| `sync_wait` | `sync_pulse_rise - sync_window_rise` | 成功捕获 sync pulse 时计算 |
-| `post_sync_rx` | `rxen_fall - sync_pulse_rise` | sync 到 RX 结束；包含剩余 payload/收尾的代理区间 |
-| `sync_to_window_end` | `sync_window_fall - sync_pulse_rise` | sync marker 到搜索窗口关闭 |
-| `post_window_rx` | `rxen_fall - sync_window_fall` | window 关闭到 RX 结束 |
-| `sync_window_duration` | `sync_window_fall - sync_window_rise` | 不把它直接等同于空口包长 |
-| `tx_to_rx_turnaround` | `next_rxen_rise - txen_fall` | 同设备先发后收 |
-| `rx_to_tx_turnaround` | `next_txen_rise - rxen_fall` | 同设备先收后发 |
-| `peer_tx_to_sync` | `receiver_sync_pulse_rise - sender_txen_rise` | 仅同一分析仪/采样时钟且设备映射已确认时；是代理延迟 |
-| `rx_timeout_duration` | `rxen_fall - rxen_rise` | 仅已确认 timeout 分类时 |
+| `tx_width` | `TXEN↓ - TXEN↑` | 完整 TX 区间，包含 TX rampup |
+| `rx_width` | `RXEN↓ - RXEN↑` | 完整 RX 区间 |
+| `rx_to_window` | `SYNC_WIN↑ - RXEN↑` | 窗口归属明确；观测 RX rampup，需与本设备配置核对 |
+| `window_to_sync` | `SYNC_PUL↑ - SYNC_WIN↑` | 有对应同步标记；同步等待 |
+| `rx_to_sync` | `SYNC_PUL↑ - RXEN↑` | RX 开始到同步标记 |
+| `sync_to_rx_end` | `RXEN↓ - SYNC_PUL↑` | 同步后继续接收剩余空口信号的状态时长，不代表接收成功 |
+| `sync_window_width` | `SYNC_WIN↓ - SYNC_WIN↑` | 完整窗口；仅未同步超时候选的窗口宽度用于核对 `rxtov_us` |
+| `sync_to_window_end` | `SYNC_WIN↓ - SYNC_PUL↑` | 对应窗口和标记明确 |
+| `post_window_rx` | `RXEN↓ - SYNC_WIN↓` | 对应窗口完整 |
+| `tx_to_next_rx` | `next RXEN↑ - TXEN↓` | 同设备相邻完整事务且无重叠 |
+| `rx_to_next_tx` | `next TXEN↑ - RXEN↓` | 同设备相邻完整事务且无重叠 |
 
-每个结果保留 sample index 和时间：
+一个 RX 内出现多个搜索窗口、多个同步标记，或窗口/标记关系不一致时，分类为 `ambiguous_rx`。仍保留完整 RX 时长，但不挑选某个窗口或标记计算同步指标，也不累计该 RX 的阶段判据。
 
-```text
-time_seconds = sample_index / samplerate_hz
-duration_seconds = (end_sample - start_sample) / samplerate_hz
-```
+`peer_links[].metrics.peer_tx_to_sync` 为 `receiver SYNC_PUL↑ - sender TXEN↑`，预期包含发送方的 TX rampup、preamble 和 syncword 时长，不是传播时延。脚本仅将 RX 内唯一的同步标记与覆盖其 sample 的对端完整 TX 区间对应；TX 区间按 `[rise, fall)` 判断，并未核对 syncword 的起止及接收窗口覆盖。`matches` 统计唯一候选，`ambiguous_matches` 保留有竞争解释的 RX，`unmatched_sync` 统计没有对应 TX 的同步观测。结果分类固定为 `timing_candidate`，不是包身份确认；需按前述硬件关系进一步核对。
 
-结果表至少包含：
+时间秒值为 `sample / samplerate_hz`，时长为样本差除以采样率。跨设备对应依赖当前分组的可信程度；重叠表示候选交互，不证明是同一个协议包。没有包 ID 和内容时不计算确认重传、ACK、包字节数或 CPU 执行时间。
 
-| Capture | Device | Transaction | Metric | Start sample | End sample | Duration | Evidence | Status/Reason |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `[生成]` | A/B/unknown | `[生成]` | `[生成]` | `[生成]` | `[生成]` | `[生成]` | observed/proxy/inferred | valid/excluded + reason |
+已知 SYNC_PUL 通道但未观察到同步，且完整 SYNC_WIN 比 RXEN 最多早 1 sample 结束时，脚本给出 `timeout_candidate`，对应通常未同步、接收超时的形态。再核对该窗口宽度与本设备的 `rxtov_us`，不把整个 RX 宽度直接当作超时配置。缺少 SYNC_PUL 通道则为 `sync_unknown`，不推定超时；窄脉冲可能漏采时说明限制。脚本未接收 `rxtov_us`，该分类不表示已经完成配置核对，也不表示协议断开。
 
-## 采样分辨率
+若窗口与 RX 共同关闭时又出现 SYNC_PUL，不能按“未同步超时”解释，也不能仅凭脉冲就宣告正常接收。应保留脉冲实测，报告与通常超时模式或同步后继续接收关系的冲突，并说明同 sample 量化是否使后续接收不可分辨。询问用户确认相应事务、当前配置或局部波形，不擅自删除脉冲、改映射或假定特殊硬件行为。当前脚本仍可能将这类事务记为 `sync_observed`；该字段只表示观察到标记，其衍生阶段不免除上述会话核对。
 
-25 MHz 下：
+## 全过程解释
 
-```text
-sample_period = 1 / 25,000,000 = 40 ns
-```
+过程分析依据完整目标窗口中的事务序列，阶段可从中途开始或结束。当前 `phases[].state` 的具体判据如下，连续次数只按有完整边界的 RX 观察累计；歧义 RX 会中断连续计数：
 
-约 50 ns 的 sync pulse 只相当于约 1.25 个采样周期，因此：
+| 状态 | 当前触发依据 | 解释 |
+| --- | --- | --- |
+| `observing` | 分析窗口起点 | 尚未达到阶段证据门槛 |
+| `establishing_candidate` | 尚未建立连续同步接收证据，已连续出现 3 次超时候选 | 重复搜索/建连尝试候选 |
+| `connection_established_candidate` | 前有搜索候选，随后首次连续出现 3 次有同步标记 RX | 建立候选，协议状态未确认 |
+| `exchanging` | 连续出现 3 次有同步标记 RX，且不满足建立/重连候选条件 | 连续同步接收证据；本状态本身不要求双向收发 |
+| `disconnected_candidate` | 已有连续同步接收证据后连续出现 3 次超时候选 | 中断候选，协议断开未确认 |
+| `reconnected_candidate` | 中断候选后连续出现 3 次有同步标记 RX | 恢复候选，协议重连未确认 |
+| `observed_inactivity` | 最后一次可观测 TX/RX 活动之后仍有采样范围 | 尾部无活动，不是断开证据 |
 
-- 可能只出现 1–2 个 high sample，也可能因采样相位而漏检；
-- 可以报告捕获到的 pulse 边沿 sample，不可靠测量其真实 50 ns 脉宽；
-- 不把单 sample pulse 当毛刺删除；
-- 没看到 pulse 不能仅凭 25 MHz capture 证明无线未同步；
-- 需要用 `golden.dsl` 统计检出率，或由用户提供更高采样率/展宽后的 marker。
+建连、交互、中断和恢复候选的阶段起点，是证据达到门槛时的 RX 结束 sample，通常晚于相关过程的真实开始；不是准确的连接建立/断开发生点。阶段区间是启发式状态的保持范围，不是协议状态的持续时间。结合 `transactions` 和 `peer_links` 解释真实观测到的方向、间隔和反例，不能仅凭 `exchanging` 声称双向链路已正常建立。
 
-所有时长报告采样率、40 ns 量化步长和显示精度。落在同一 sample 的边沿不能排序。
+工具输出的阶段、证据计数和实际窗口是汇报依据；不能将缺少必要证据的概念补成已发生事件。所有阶段结论继承通道角色、分组及同步可见性的不确定性。仅覆盖正常交互窗口时写明未覆盖建立或断开；尾部静默可由休眠、无业务或采样边界解释，不能宣布连接断开。
 
-## 异常与缺失信号
+当前规则是确定性启发式。角色规则的已标注片段回放只能证明已知反例得到改善；生命周期判断、不同固件时序、缺信号和软件标记仍需独立实机验证。合成测试或校准样本匹配不等于泛化准确率已验收。
 
-- 只有 TXEN：只计算 TX 区间与间隔，不推断 RX/sync。
-- 只有 RXEN：只计算 RX 区间与间隔，不区分成功接收和 timeout。
-- 有 RXEN + sync window、无 pulse：输出 `no_pulse_observed`；结合收尾关系可给 `timeout_candidate`，但注明窄 pulse 漏检风险。
-- 有 sync pulse、无 sync window：记录 pulse 候选，不能计算 ramp-up/sync wait。
-- 同设备 TXEN/RXEN 重叠：标记通道分组、角色识别或采集异常，不强行配对。
-- 首尾半事件、缺边沿、重复边沿、同 sample 顺序不明：排除并记录原因。
-- 两台设备使用同一逻辑分析仪时可以直接比较 sample；不同分析仪未经同步和漂移校准时不能计算跨设备差值。
+## 分辨率与边界
 
-## CPU 与包长边界
+采样周期为 `1 / samplerate_hz`，25 MHz 时为 40 ns。约 50 ns 的 SYNC_PUL 可能只有 1–2 个高电平 sample；实际是否可见还受采集链路和输入信号影响。报告观测到的 sample，不声称准确测得真实 50 ns 脉宽；未观察到标记不能独自证明未同步。
 
-当前四类信号没有任务、函数、ISR 或调度器 marker，不能计算 CPU execution time，也不能区分抢占、等待、DMA 或睡眠。用户增加软件 GPIO 后，再为每个 CPU 指标定义 start/end 和 elapsed/on-CPU 语义。
-
-TXEN 宽度可以报告为 TX 状态持续时间。若“包长”指字节数，仅凭时长无法确定；还需要 PHY 速率、编码、preamble/header/CRC 和其他空口开销。没有这些信息时只报告时间长度，不换算字节数。
+同一 sample 的多路边沿不可排序；不同分析仪未校准同步与漂移时不可作精确差值。CSV 的尾部长度可能来自格式化注释，应保留上游警告。事件文件完整，只证明已提供窗口的事件完整，不证明整段连接生命周期都已被采集。

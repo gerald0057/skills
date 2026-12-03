@@ -41,11 +41,13 @@ python3 scripts/waveform_tool.py analyze /absolute/capture.dsl \
   --output /absolute/result.json
 ```
 
-只有用户需要所有边沿时增加：
+用户需要完整边沿，或下游分析脚本需要重建时序时增加：
 
 ```bash
 --events-output /absolute/events.jsonl
 ```
+
+完整事件供脚本流式读取，不供模型逐行阅读。下游交接同时提供结果 JSON 和其 `event_detail` 指向的 JSONL；事件顺序与校验字段见 [references/result-schema.md](references/result-schema.md)。
 
 ## 选择采集模式
 

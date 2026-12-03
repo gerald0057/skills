@@ -1,91 +1,61 @@
 ---
 name: smartrf-debugio
-description: "使用 gx-dsview-cli 和 DSView 逻辑分析文件采集并分析 2.4 GHz 无线 DebugIO 时序，覆盖设备能力确认、可配置通道与样本数采集、.dsl/CSV/VCD 波形检查、TXEN/RXEN/SYNC WINDOW/SYNC PULSE 识别，以及发送、接收、同步和条件性的 CPU 耗时计算。用于启动一次逻辑分析仪采样、分析单设备或双设备无线收发顺序、测量 TX/RX 区间、识别接收成功或超时，或诊断无线时序异常。"
+description: "用于分析 SmartRF 无线 DebugIO 波形中的 TXEN、RXEN、SYNC_WIN、SYNC_PUL，推断未知通道角色和单设备或双设备归属，检查缺失信号、收发交互，以及建连、断开和重连过程的时序证据。不用于协议包内容解码。"
 ---
 
 # SmartRF-DebugIO
 
-## 使用参考资料
+本 skill 解释无线 DebugIO 的信号和过程。通用波形采集、DSL/CSV 读取与基础测量由 `logic-analyzer` 提供；本 skill 的脚本只分析文件。
 
-- 准备、执行或排查采集时读取 [dsview-cli.md](references/dsview-cli.md)。以当前环境中的 `gx-dsview/docs/cli.md` 为命令接口权威来源。
-- 识别信号、配对边沿或计算耗时时读取 [timing-analysis.md](references/timing-analysis.md)。
-- 首次建档或关键字段缺失时，只读取 [requirements-qa.md](references/requirements-qa.md) 中与当前任务相关的段落。
-- 依赖字段仍未确定时停在对应步骤，不用经验值填补通道、样本数、输出路径或信号语义。
+## 输入与协作
 
-## 遵守核心约束
+- 已有 `logic-analyzer` 结果 JSON 和完整边沿 JSONL：直接分析，不要求连接硬件。
+- 已有 `.dsl` 或 DSView transition CSV：加载 `logic-analyzer`，先安全检查，再用 `analyze --events-output` 生成结果和完整边沿。
+- 用户要求采集并分析：主动加载 `logic-analyzer`，由它完成设备检查、参数校验和 `acquire`；在对话中说明即将开始采集，返回后立即说明采集结束，再进行分析。需要外部配合时遵循它的就绪与提示规则，不把“准备启动”描述成已确认硬件 armed。
+- 仅请求离线分析而数据不足：先分析可用部分，说明补采所需信号或窗口；不自行启动采集。
 
-- 使用 `gx-dsview-cli`，不要混用 DSView GUI、`sigrok-cli` 或其他前端的参数。
-- 将“开始扫描”解释为启动一次逻辑采样；将 USB `devices` 操作称为“设备枚举”，避免混淆。
-- 当前开发机优先使用 `/home/zhuhy/opt/gx-dsview/bin/gx-dsview-cli`。该路径不存在时，先检查 PATH 中的 `gx-dsview-cli`，仍找不到再向用户索取绝对路径。
-- 当前文档目录是 `/home/zhuhy/workspace/projects/ideas/gx-dsview/docs`。其他环境不假定相同用户目录；版本或参数不一致时请求用户提供文档路径。
-- 默认选择 device `0`。同一设备只允许一个 CLI/GUI 进程控制；不要递归调用或并发启动第二次 capabilities/capture。
-- 把用户给出的多通道常用采样率 `25M` 作为项目基线，而不是设备或所有场景的通用默认值。通道组合变化时依据 capabilities 或用户提供的能力信息校验。
-- 默认保留原始 `.dsl`，使用唯一输出路径，不自行加入 `--force`。DebugIO 采集默认加 `--no-private-decode`，除非用户明确要求运行独立的 gx-private 协议解析。
-- 区分直接观测的 GPIO 边沿、射频状态的代理语义和真实空口边界。不要把代理事件描述成未经验证的 preamble/SFD 或精确 on-air 边界。
-- 现有四类射频硬件信号只能测量无线状态的 elapsed time。没有任务/ISR/软件 GPIO marker 时，明确报告 CPU 时间不可测。
-- 本项目已有接线由用户保证；不要把未填写的电气表作为既有采集的阻塞项。若任务包含新接线、改电压或驱动 DUT，再单独确认电气条件。
+准备输入、调用工具或解释 JSON 时读取 [logic-analyzer.md](references/logic-analyzer.md)。识别信号、设备分组、事务或连接过程时读取 [timing-analysis.md](references/timing-analysis.md)。
 
-## 执行工作流
+`logic-analyzer` 不可用时仍可分析已有的标准结果；不能自行解压 DSL、调用硬件 CLI 或控制串口。VCD 不是当前分析入口，需先取得受支持的波形或标准结果。
 
-### 1. 确认动作与输入
+## 执行分析
 
-将请求归入以下一种或多种类型：
+从本 skill 目录调用，或将脚本路径展开为绝对路径：
 
-- 生成或解释 gx-dsview-cli 命令；
-- 启动一次实时采集，再由串口命令刺激 DUT；
-- 检查、校验或导出已有 `.dsl`；
-- 分析 CSV、VCD 或已确认格式中的无线 DebugIO；
-- 比较多个 capture 或诊断 TX/RX/sync 异常。
+```bash
+python3 scripts/debugio_tool.py analyze \
+  --waveform-result /absolute/waveform.json \
+  --output /absolute/debugio.json
+```
 
-实际采集前确认物理通道列表、正样本数、唯一输出路径和 CLI timeout。只有在用户要求执行采集时才控制硬件。
+已知部分或全部通道映射时增加 `--mapping /absolute/mapping.json`。默认尝试自动识别，不把缺少映射当作开始分析的阻塞项。显式映射约束推断；冲突应报告，不能静默改写用户映射。
 
-### 2. 解析运行环境
+工具以 active-high 信号关系推断最多两台设备，使用有约束的启发式，评分不是概率。角色识别与设备分组共同判断，设备 A/B 只是分析标签，不等同于 Host/Device。证据不足时保留候选和未归属通道；只有 TX/RX 且形态对称时不强行定名。低活动、复杂时序或多个合理组合时，可通过显式映射补足外部已知信息。
 
-1. 将用户提供的 `~` 路径解析为绝对路径，并检查 CLI 存在且可执行。
-2. 若当前安装路径不存在，检查 `command -v gx-dsview-cli`；仍不存在时询问用户，不搜索或执行名称相近的程序。
-3. 检查动态链接的 `libusb`。当前 Ubuntu 22 环境需使用 `dsview-cli.md` 中记录的系统 libusb 单命令前缀；其他环境先确认实际系统库路径，不照搬。
-4. 使用无参数调用或本地 `docs/cli.md` 确认命令面；不要假定存在全局 `--help` 或 `--version`。
-5. 第一次使用未知设备配置时先枚举 devices；需要能力信息时串行执行 capabilities。不要把 devices 返回的 `status=unknown` 解释为设备可用。
+按 `parameters.ruleset_version` 区分规则版本。单个完整三联可提供低证据推断，必须同时报告 `single_cycle`，不能称为重复验证。未归属不等于软件调试，不依据文件名或固定通道顺序补全角色。
 
-### 3. 配置并启动采集
+硬件时序按各设备自身配置核对：先 RXEN 拉起，经过 RX rampup 后 SYNC_WIN 拉起，此时才真正具备同步搜索能力；`SYNC_WIN↑ - RXEN↑` 就是这段 rampup。TXEN 包含 TX rampup，之后才发送 preamble 和 syncword。对端 SYNC_PUL 应对应 syncword 发送完成，且接收窗口须覆盖该 syncword。SYNC_PUL 后窗口立即关闭，RXEN 继续保持到剩余空口信号接收结束。具体关系、量化限制和配置缺失处理见时序参考；不同设备的 rampup 不默认相同。
 
-1. 从 [dsview-cli.md](references/dsview-cli.md) 展开 current-environment capture 模板。
-2. 使用 device `0`、任务给出的物理通道和 samples；没有新依据时采用 `25M` 项目基线。
-3. 默认使用无触发固定样本采集。需要边沿触发时，先确认触发通道已启用，并说明成功触发与 pretrigger 尚需结合实际设备验证。
-4. 保证输出父目录存在，目标 `.dsl` 不存在；除非用户明确允许，否则不覆盖。
-5. 启动 capture 后再执行串口连接/发送命令。CLI 是前台阻塞进程且没有已文档化的机器可读 armed 通知；使用用户确认的启动等待时间，或使用已验证的硬件触发，不凭进程已启动就假定采集已就绪。
-6. 同一设备上的串口刺激可以并行进行，但不得再启动第二个 gx-dsview capabilities/capture。
-7. 同时检查退出码和 stdout JSON；stderr 只用于诊断。
+SYNC_WIN 与 RXEN 同时关闭且未观察到 SYNC_PUL 时，一般支持未同步、接收超时的候选解释；此时窗口高电平时长应与本设备的 `rxtov_us` 一致，不包含 RX rampup。已同步而提前关闭的窗口不套用该等式。共同关闭时又出现脉冲，应报告与通常超时模式的冲突或采样分辨率限制，在会话中询问确认，不能仅凭共同关闭宣告超时，也不能忽略冲突宣告正常同步。
 
-### 4. 验证并导出采集
+完整事件交给脚本流式处理，不把 JSONL 全文送入模型。结果文件记录完整扫描范围的计数和统计，逐事件证据采用有上限的样例。查看 `--help` 获取资源预算；超限先缩小目标通道或时间窗口，并将结论范围同步缩小。
 
-1. 成功采集后依次执行 `inspect --json` 与 `validate --json`。
-2. 从 capture JSON 检查 `requested_sample_count` 与实际 `sample_count`；从 `inspect` 检查文件实际 samplerate、sample count、物理通道、trigger position 和 `complete`。
-3. 保留 `.dsl`，按分析需要导出 CSV 或 VCD；不要把导出文件当作唯一原始证据。
-4. 将 exit `13` 且 `capture_status=success` 识别为“采集成功、私有解析失败”的 partial 状态，而不是丢弃 `.dsl`。
-5. 发现 busy、unsupported configuration、timeout、disconnect 或 file error 时按结构化错误码处理，不匹配英文 message。
+## 解释与输出
 
-### 5. 识别并分析信号
+终端先报告设备分组与四类信号的识别状态，再说明收发过程、异常和证据位置，引用完整结果 JSON。区分“已识别”“归属不确定”“已知通道无活动”“未找到”和“明确未采集”；全低通道不证明设备缺少某类信号。
 
-1. 最多按两个设备、每设备四类信号处理八个通道；为每台设备维护独立状态机。
-2. 物理通道映射优先于波形猜测。映射缺失时只输出带置信度的候选角色，不把形状推断写成确定通道名。
-3. 支持只有 TXEN/RXEN 或缺少部分 sync 信号的 capture；只计算现有边沿能直接支撑的指标。
-4. 识别单设备 `TX -> RX` 或 `RX -> TX` 的半双工顺序；不要因此禁止设备 A TX 与设备 B RX 的正常跨设备重叠。
-5. 从 capture 中段选择完整 rise/fall 区间，排除文件首尾半事件、缺失边沿与无法唯一配对的事件。
-6. 按 [timing-analysis.md](references/timing-analysis.md) 计算 TX、RX、ramp-up、sync wait、post-sync 和 turnaround 指标。
-7. 在 25 MHz 下把采样周期记录为 40 ns；约 50 ns 的 sync pulse 可能只有 1–2 个采样点，禁止默认单点毛刺过滤，也不要声称能可靠测量其脉宽。
+输出以 sample index 为权威位置，同时给出采样率和可换算时间。保留首尾截断、同 sample 边沿无法排序和窄同步脉冲可能未检出的限制。不要默认过滤单 sample 脉冲。
 
-### 6. 输出结果
+连接建立、断开、重连属于时序候选；同步标记不证明 CRC/ACK 成功，重复发射不证明重传，静默不证明断开。没有对应证据时写明不可判断。`status=success` 表示计算完成，不代表映射已确认或无线连接正常。四类信号不提供 CPU 执行时间或包字节内容。
 
-依次报告：
+### 会话确认（每次给出新判定后必须执行）
 
-1. 结论、事务方向与异常摘要；
-2. CLI 路径/指纹、设备、采样率、通道、samples 和完整命令；
-3. 文件 inspect/validate 结果；
-4. 通道角色、证据等级和置信度；
-5. 单事件时间戳、区间明细和所需统计；
-6. 接收成功、候选超时、缺信号和排除样本；
-7. 40 ns 量化、窄 pulse 可见性、代理边界和其他不确定性；
-8. 原始 `.dsl` 与派生文件位置。
+按以下顺序在会话中输出，不能只写在 JSON 或工具日志里：
 
-若用户要求 CPU 时间或包字节长度，但没有 CPU marker、PHY 速率或帧结构，分别报告不可测；可以给出无线状态持续时间，不能伪造 CPU execution time 或字节数。
+1. **自主判定**：先给出设备分组、四类角色、候选和依据。缺少映射或配置不阻止这一步，不先要求用户填好全部通道答案。
+2. **验证范围**：分别说明波形实测值、自动推断、已有用户确认，以及硬件配置核对情况。工具当前只测量并推断，不接收 rampup、`rxtov_us` 或空口配置；`hardware_timing_validation=not_performed`。配置已在会话提供时，按时序参考核对并列出依据、期望、实测和偏差；缺配置时标为未核对，不把观测延迟反填为配置来证明自己。
+3. **确认问题**：即使候选唯一，也明确询问“请确认上述通道角色及设备分组是否正确；如有误，请指出通道和实际信号/设备”。有歧义或无法判定时，先说明具体原因，再提出能区分候选的最小问题，例如本设备的 RX rampup/`rxtov_us`、发射空口时序、某一通道的实际接线，或是否有覆盖所需边沿的片段。不能仅写“无法判断”结束，也不能要求用户确认一个被隐藏的备选解释。
+
+新结果的 `interpretation_status=pending_user_confirmation` 表示会话待确认；脚本不自行确认。用户回复后，仅将其明确认可的部分视为用户确认，纠正内容用于新的分析结果，保留原始输出。确认通道映射不等于确认 CRC、包身份或连接阶段。已有明确映射无需重复询问同一映射，但新推断的角色、分组或过程结论仍需确认。用户无法确认时保留未确认状态，说明尚缺什么证据。
+
+使用人工评审修正规则时，分开统计明确纠正、保留未知、默认未修改和未评审项；A/B 名称允许互换，比较实际分组。保留旧判定及评审文件，向新路径输出回放结果，不把标签作为 `--mapping` 输入来宣称自动识别成功。回放数据属于校准集，不代替独立样本验证；工具不自行学习或改写规则。
